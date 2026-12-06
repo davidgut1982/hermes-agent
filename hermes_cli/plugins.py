@@ -161,6 +161,26 @@ VALID_HOOKS: Set[str] = {
     "on_session_end",
     "on_session_finalize",
     "on_session_reset",
+    # Construction-time child-agent shaping hook. Fired inside
+    # delegate_tool._build_child_agent AFTER all core resolution (toolset
+    # intersection, credential inherit/override, system prompt) and
+    # immediately BEFORE the child AIAgent is constructed. Callbacks receive
+    # the resolved construction params as kwargs (enabled_toolsets, model,
+    # provider, api_mode, base_url, max_iterations, ephemeral_system_prompt,
+    # plus read-only goal/context/role/task_index/parent_agent) and may
+    # return a dict overriding a WHITELISTED subset of those params:
+    #   {"enabled_toolsets": [...], "model": "...", ...}
+    # Only enabled_toolsets, model, provider, api_mode, base_url,
+    # max_iterations, and ephemeral_system_prompt are honoured; other keys are
+    # ignored, and a whitelisted key with a malformed value is skipped (the
+    # baseline value is kept) so a bad return can't crash child construction.
+    # This is the generic seam that lets a plugin grant a child MCP toolsets
+    # the parent never loaded (toolset bypass) or pin a per-child model/prompt
+    # — construction concerns the request/execution middleware seams cannot
+    # reach. Pure no-op when unused. NOTE: the callback MUST accept **kwargs —
+    # invoke_hook injects extra kwargs (e.g. telemetry_schema_version) into
+    # every hook call, so a fixed-signature callback would raise.
+    "pre_child_build",
     "subagent_start",
     "subagent_stop",
     # Gateway pre-dispatch hook. Fired once per incoming MessageEvent

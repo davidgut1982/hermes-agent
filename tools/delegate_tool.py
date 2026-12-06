@@ -1043,6 +1043,155 @@ def _inherit_parent_base_url(parent_agent, fallback_base_url: Optional[str]) -> 
     return fallback_base_url or None
 
 
+# Keys in the params dict that are READ-ONLY context for a plugin's decision
+# (returning them has no effect). Everything else is a whitelisted override —
+# see ``_PRE_CHILD_BUILD_VALIDATORS``.
+_PRE_CHILD_BUILD_CONTEXT_KEYS = frozenset(
+    {"goal", "context", "role", "task_index", "parent_agent", "task_spec"}
+)
+
+
+def _coerce_nonempty_str(value: Any) -> Optional[str]:
+    """Return *value* iff it is a non-empty string, else None (reject).
+
+    Why: model/provider/api_mode/base_url are passed straight to AIAgent, which
+    is OUTSIDE the hook try/except — a None or non-string from a callback would
+    crash construction. A non-empty string is the only safe shape.
+    Test: "x" -> "x"; "" -> None; None -> None; 5 -> None.
+    """
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _coerce_int(value: Any) -> Optional[int]:
+    """Return *value* coerced to int, or None if it cannot be (reject).
+
+    Why: max_iterations rides into AIAgent as an int budget; a YAML string or
+    garbage must be rejected here, not corrupt the child or crash construction.
+    Accepts bool-free ints and int-like strings; rejects everything else.
+    Test: 7 -> 7; "7" -> 7; "garbage" -> None; True -> None; None -> None.
+    """
+    if isinstance(value, bool):  # bool is an int subclass — reject explicitly
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _coerce_str_list(value: Any) -> Optional[list]:
+    """Return a list[str] copy of *value*, or None if it is not one (reject).
+
+    Why: enabled_toolsets must be a list of toolset-name strings; a non-list
+    (or a list with non-string elements) would break toolset resolution /
+    AIAgent. Returns an independent copy so later code can't alias a callback's
+    object.
+    Test: ["a","b"] -> ["a","b"]; [] -> []; "a" -> None; ["a",1] -> None.
+    """
+    if not isinstance(value, list):
+        return None
+    if not all(isinstance(t, str) for t in value):
+        return None
+    return list(value)
+
+
+# Whitelisted override key -> validator/coercer. A callback may override ONLY
+# these keys, and ONLY with a value the validator accepts; a rejected value is
+# logged and SKIPPED so the baseline value survives. This restricts both KEYS
+# and VALUES so a malformed callback return can never crash the AIAgent(...)
+# construction that happens outside the hook's own error handling.
+_PRE_CHILD_BUILD_VALIDATORS = {
+    "enabled_toolsets": _coerce_str_list,
+    "model": _coerce_nonempty_str,
+    "provider": _coerce_nonempty_str,
+    "api_mode": _coerce_nonempty_str,
+    "base_url": _coerce_nonempty_str,
+    "max_iterations": _coerce_int,
+    "ephemeral_system_prompt": lambda v: v if isinstance(v, str) else None,
+}
+# Overrides worth naming in the audit log old->new (operator-relevant routing;
+# not secrets, so not redacted). Toolsets/iterations/prompt are logged by key.
+_PRE_CHILD_BUILD_AUDIT_VALUE_KEYS = ("base_url", "provider", "model")
+
+
+def _invoke_pre_child_build_hook(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Fire the ``pre_child_build`` plugin hook and merge VALIDATED overrides.
+
+    Why: gives plugins a generic, profile-agnostic construction-time seam to
+    shape a delegated child (the only place the toolset-bypass / per-child
+    model / system-prompt behaviour can be applied, since those are
+    construction concerns the tool_request / tool_execution middleware seams
+    cannot reach). Kept profile-agnostic so it is acceptable upstream — the
+    profile semantics live entirely in the consuming plugin.
+    What: invokes ``pre_child_build`` with *params* as kwargs (callbacks must
+    accept ``**kwargs`` — the plugin manager injects telemetry kwargs). Each
+    callback may return a dict; for every returned dict, keys in
+    :data:`_PRE_CHILD_BUILD_VALIDATORS` whose VALUE passes its validator replace
+    the corresponding value in a copy of *params* (later callbacks win). A
+    non-whitelisted key, or a whitelisted key with a malformed value, is logged
+    and skipped (baseline preserved) — critical because the resulting values
+    flow into ``AIAgent(...)`` OUTSIDE this function's try/except, so an
+    unvalidated bad value would crash delegation. Any applied override emits one
+    audit ``logger.info`` naming the changed keys (and old->new for
+    base_url/provider/model) so operators can attribute a reroute. Any error
+    (import failure, raising callback) degrades to unchanged params.
+    Test: malformed values (max_iterations="garbage", base_url=None,
+    enabled_toolsets not-a-list) are skipped and the child still builds from
+    baseline; a bogus key is ignored; a raising callback returns params
+    unchanged. See tests/tools/test_pre_child_build_hook.py.
+    """
+    resolved = dict(params)
+    try:
+        from hermes_cli.plugins import invoke_hook as _invoke_hook
+
+        results = _invoke_hook("pre_child_build", **params)
+    except Exception:
+        logger.debug("pre_child_build hook invocation failed", exc_info=True)
+        return resolved
+
+    applied: Dict[str, Any] = {}
+    for ret in results or []:
+        if not isinstance(ret, dict):
+            continue
+        for key, value in ret.items():
+            validator = _PRE_CHILD_BUILD_VALIDATORS.get(key)
+            if validator is None:
+                # Non-whitelisted key (or read-only context key) — ignore.
+                continue
+            coerced = validator(value)
+            if coerced is None and value is not None:
+                logger.warning(
+                    "pre_child_build: ignoring override %r with invalid value "
+                    "%r; keeping baseline",
+                    key,
+                    value,
+                )
+                continue
+            if coerced is None:
+                # Callback explicitly returned None for this key — treat as
+                # "no override" rather than forcing a null into construction.
+                continue
+            resolved[key] = coerced
+            applied[key] = coerced
+
+    if applied:
+        _audit = []
+        for key in sorted(applied):
+            if key in _PRE_CHILD_BUILD_AUDIT_VALUE_KEYS:
+                _audit.append(f"{key}: {params.get(key)!r} -> {applied[key]!r}")
+            else:
+                _audit.append(key)
+        logger.info(
+            "pre_child_build: applied overrides for subagent task %s: %s",
+            params.get("task_index"),
+            "; ".join(_audit),
+        )
+    return resolved
+
+
 def _build_child_agent(
     task_index: int,
     goal: str,
@@ -1064,6 +1213,10 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    # Opaque per-task spec (the task dict) forwarded verbatim to the
+    # pre_child_build hook as read-only context. Core never interprets its
+    # keys; a plugin reads its own fields to drive construction overrides.
+    task_spec: Optional[Dict[str, Any]] = None,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -1299,22 +1452,58 @@ def _build_child_agent(
         # openrouter/pareto-code), so we keep it inherited even when the
         # provider is overridden — it's a no-op on any other model.
 
+    # ── pre_child_build seam ─────────────────────────────────────────────
+    # Generic, profile-agnostic construction-time hook. After all core
+    # resolution (toolset intersection, credential inherit/override, system
+    # prompt) and immediately BEFORE the child is constructed, plugins may
+    # shape a whitelisted subset of construction params. This is the ONLY
+    # point where a plugin can grant a child MCP toolsets the parent never
+    # loaded (toolset bypass) or pin a per-child model/system prompt, because
+    # those are construction-time concerns the request/execution middleware
+    # seams cannot reach. The hook is a pure no-op when unused — zero
+    # behaviour change without a plugin. See the pre_child_build hook in
+    # hermes_cli/plugins.py (VALID_HOOKS) for the contract.
+    _build_params = {
+        "enabled_toolsets": child_toolsets,
+        "model": effective_model,
+        "provider": effective_provider,
+        "api_mode": effective_api_mode,
+        "base_url": effective_base_url,
+        "max_iterations": max_iterations,
+        "ephemeral_system_prompt": child_prompt,
+        # Read-only context for the plugin's decision (not overridable).
+        "goal": goal,
+        "context": context,
+        "role": effective_role,
+        "task_index": task_index,
+        # parent_agent is passed as the live object (same as subagent_start) so
+        # a plugin can inspect it, but it is NOT overridable — see the context
+        # key set. Plugins must treat it as read-only.
+        "parent_agent": parent_agent,
+        # Opaque per-task spec (the raw task dict). Pass a shallow COPY so a
+        # callback mutating it cannot surprise a later consumer of the real
+        # task dict (LOW-1). Core does not interpret it; plugins read their own
+        # fields (e.g. a profile name) from here.
+        "task_spec": dict(task_spec) if isinstance(task_spec, dict) else {},
+    }
+    _build_params = _invoke_pre_child_build_hook(_build_params)
+
     child = AIAgent(
-        base_url=effective_base_url,
+        base_url=_build_params["base_url"],
         api_key=effective_api_key,
-        model=effective_model,
-        provider=effective_provider,
-        api_mode=effective_api_mode,
+        model=_build_params["model"],
+        provider=_build_params["provider"],
+        api_mode=_build_params["api_mode"],
         acp_command=effective_acp_command,
         acp_args=effective_acp_args,
-        max_iterations=max_iterations,
+        max_iterations=_build_params["max_iterations"],
         max_tokens=getattr(parent_agent, "max_tokens", None),
         reasoning_config=child_reasoning,
         prefill_messages=getattr(parent_agent, "prefill_messages", None),
         fallback_model=parent_fallback,
-        enabled_toolsets=child_toolsets,
+        enabled_toolsets=_build_params["enabled_toolsets"],
         quiet_mode=True,
-        ephemeral_system_prompt=child_prompt,
+        ephemeral_system_prompt=_build_params["ephemeral_system_prompt"],
         log_prefix=f"[subagent-{task_index}]",
         platform="subagent",
         skip_context_files=True,
@@ -1356,8 +1545,12 @@ def _build_child_agent(
 
     # Share a credential pool with the child when possible so subagents can
     # rotate credentials on rate limits instead of getting pinned to one key.
+    # Resolve the pool from the POST-hook provider/base_url (the endpoint the
+    # child actually connects to): if a plugin override rerouted the child to a
+    # different provider/base_url, leasing creds for the parent's ORIGINAL
+    # endpoint would pin the child to the wrong keys (bug #7833 failure mode).
     child_pool = _resolve_child_credential_pool(
-        effective_provider, parent_agent, effective_base_url
+        _build_params["provider"], parent_agent, _build_params["base_url"]
     )
     if child_pool is not None:
         child._credential_pool = child_pool
@@ -2346,6 +2539,11 @@ def delegate_task(
     role: Optional[str] = None,
     background: Optional[bool] = None,
     parent_agent=None,
+    # Opaque extra tool args core does not interpret. Forwarded verbatim into
+    # the single-goal task spec so a plugin's pre_child_build hook can read
+    # its own fields (e.g. a profile name). Batch mode carries per-task
+    # extras in the task dicts themselves, so this only augments single-goal.
+    **extras: Any,
 ) -> str:
     """
     Spawn one or more child agents to handle delegated tasks.
@@ -2445,7 +2643,10 @@ def delegate_task(
             )
         task_list = tasks
     elif goal and isinstance(goal, str) and goal.strip():
-        task_list = [{"goal": goal, "context": context, "role": top_role}]
+        # Fold opaque extra args (e.g. a plugin-injected profile name) into the
+        # synthesized single-goal task dict so pre_child_build sees them as
+        # task_spec. Core never interprets these keys.
+        task_list = [{"goal": goal, "context": context, "role": top_role, **extras}]
     else:
         return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
 
@@ -2496,6 +2697,12 @@ def delegate_task(
                 max_iterations=effective_max_iter,
                 task_count=n_tasks,
                 parent_agent=parent_agent,
+                # Opaque per-task spec forwarded verbatim to the
+                # pre_child_build hook as read-only context. Core does not
+                # interpret its keys — a plugin reads its own fields (e.g. a
+                # profile name) to decide construction overrides. See the
+                # pre_child_build hook contract in hermes_cli/plugins.py.
+                task_spec=t,
                 override_provider=creds["provider"],
                 override_base_url=creds["base_url"],
                 override_api_key=creds["api_key"],
@@ -3488,6 +3695,23 @@ registry.register(
         role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")),
         parent_agent=kw.get("parent_agent"),
+        # Forward any args not named above (e.g. a plugin-injected profile)
+        # as opaque extras so pre_child_build can read them via task_spec.
+        **{
+            k: v
+            for k, v in (args or {}).items()
+            if k
+            not in {
+                "goal",
+                "context",
+                "tasks",
+                "max_iterations",
+                "acp_command",
+                "acp_args",
+                "role",
+                "background",
+            }
+        },
     ),
     check_fn=check_delegate_requirements,
     emoji="🔀",
