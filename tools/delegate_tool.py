@@ -1043,28 +1043,82 @@ def _inherit_parent_base_url(parent_agent, fallback_base_url: Optional[str]) -> 
     return fallback_base_url or None
 
 
-# Construction params a pre_child_build plugin callback is permitted to
-# override. Everything else in the params dict (goal, context, role,
-# task_index, parent_agent) is read-only context for the plugin's decision —
-# returning those keys has no effect. Keeping the whitelist tight stops the
-# hook from becoming an arbitrary kwargs sink into AIAgent (a footgun and a
-# security surface): a plugin can shape WHICH tools/model/prompt the child
-# gets, not inject unvetted constructor arguments.
-_PRE_CHILD_BUILD_OVERRIDABLE = frozenset(
-    {
-        "enabled_toolsets",
-        "model",
-        "provider",
-        "api_mode",
-        "base_url",
-        "max_iterations",
-        "ephemeral_system_prompt",
-    }
+# Keys in the params dict that are READ-ONLY context for a plugin's decision
+# (returning them has no effect). Everything else is a whitelisted override —
+# see ``_PRE_CHILD_BUILD_VALIDATORS``.
+_PRE_CHILD_BUILD_CONTEXT_KEYS = frozenset(
+    {"goal", "context", "role", "task_index", "parent_agent", "task_spec"}
 )
 
 
+def _coerce_nonempty_str(value: Any) -> Optional[str]:
+    """Return *value* iff it is a non-empty string, else None (reject).
+
+    Why: model/provider/api_mode/base_url are passed straight to AIAgent, which
+    is OUTSIDE the hook try/except — a None or non-string from a callback would
+    crash construction. A non-empty string is the only safe shape.
+    Test: "x" -> "x"; "" -> None; None -> None; 5 -> None.
+    """
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _coerce_int(value: Any) -> Optional[int]:
+    """Return *value* coerced to int, or None if it cannot be (reject).
+
+    Why: max_iterations rides into AIAgent as an int budget; a YAML string or
+    garbage must be rejected here, not corrupt the child or crash construction.
+    Accepts bool-free ints and int-like strings; rejects everything else.
+    Test: 7 -> 7; "7" -> 7; "garbage" -> None; True -> None; None -> None.
+    """
+    if isinstance(value, bool):  # bool is an int subclass — reject explicitly
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _coerce_str_list(value: Any) -> Optional[list]:
+    """Return a list[str] copy of *value*, or None if it is not one (reject).
+
+    Why: enabled_toolsets must be a list of toolset-name strings; a non-list
+    (or a list with non-string elements) would break toolset resolution /
+    AIAgent. Returns an independent copy so later code can't alias a callback's
+    object.
+    Test: ["a","b"] -> ["a","b"]; [] -> []; "a" -> None; ["a",1] -> None.
+    """
+    if not isinstance(value, list):
+        return None
+    if not all(isinstance(t, str) for t in value):
+        return None
+    return list(value)
+
+
+# Whitelisted override key -> validator/coercer. A callback may override ONLY
+# these keys, and ONLY with a value the validator accepts; a rejected value is
+# logged and SKIPPED so the baseline value survives. This restricts both KEYS
+# and VALUES so a malformed callback return can never crash the AIAgent(...)
+# construction that happens outside the hook's own error handling.
+_PRE_CHILD_BUILD_VALIDATORS = {
+    "enabled_toolsets": _coerce_str_list,
+    "model": _coerce_nonempty_str,
+    "provider": _coerce_nonempty_str,
+    "api_mode": _coerce_nonempty_str,
+    "base_url": _coerce_nonempty_str,
+    "max_iterations": _coerce_int,
+    "ephemeral_system_prompt": lambda v: v if isinstance(v, str) else None,
+}
+# Overrides worth naming in the audit log old->new (operator-relevant routing;
+# not secrets, so not redacted). Toolsets/iterations/prompt are logged by key.
+_PRE_CHILD_BUILD_AUDIT_VALUE_KEYS = ("base_url", "provider", "model")
+
+
 def _invoke_pre_child_build_hook(params: Dict[str, Any]) -> Dict[str, Any]:
-    """Fire the ``pre_child_build`` plugin hook and merge whitelisted overrides.
+    """Fire the ``pre_child_build`` plugin hook and merge VALIDATED overrides.
 
     Why: gives plugins a generic, profile-agnostic construction-time seam to
     shape a delegated child (the only place the toolset-bypass / per-child
@@ -1072,17 +1126,22 @@ def _invoke_pre_child_build_hook(params: Dict[str, Any]) -> Dict[str, Any]:
     construction concerns the tool_request / tool_execution middleware seams
     cannot reach). Kept profile-agnostic so it is acceptable upstream — the
     profile semantics live entirely in the consuming plugin.
-    What: invokes ``pre_child_build`` with *params* as kwargs; each callback may
-    return a dict; for every returned dict, keys in
-    :data:`_PRE_CHILD_BUILD_OVERRIDABLE` replace the corresponding value in a
-    copy of *params* (later callbacks win on conflict). Non-whitelisted keys are
-    ignored. Any error (import failure, raising callback) degrades to the
-    unchanged params so delegation never breaks. Returns the (possibly
-    mutated) params dict.
-    Test: a callback returning {"enabled_toolsets": [...]} changes the returned
-    dict; a bogus key is ignored; a raising callback returns params unchanged;
-    no callbacks returns params unchanged. See
-    tests/tools/test_pre_child_build_hook.py.
+    What: invokes ``pre_child_build`` with *params* as kwargs (callbacks must
+    accept ``**kwargs`` — the plugin manager injects telemetry kwargs). Each
+    callback may return a dict; for every returned dict, keys in
+    :data:`_PRE_CHILD_BUILD_VALIDATORS` whose VALUE passes its validator replace
+    the corresponding value in a copy of *params* (later callbacks win). A
+    non-whitelisted key, or a whitelisted key with a malformed value, is logged
+    and skipped (baseline preserved) — critical because the resulting values
+    flow into ``AIAgent(...)`` OUTSIDE this function's try/except, so an
+    unvalidated bad value would crash delegation. Any applied override emits one
+    audit ``logger.info`` naming the changed keys (and old->new for
+    base_url/provider/model) so operators can attribute a reroute. Any error
+    (import failure, raising callback) degrades to unchanged params.
+    Test: malformed values (max_iterations="garbage", base_url=None,
+    enabled_toolsets not-a-list) are skipped and the child still builds from
+    baseline; a bogus key is ignored; a raising callback returns params
+    unchanged. See tests/tools/test_pre_child_build_hook.py.
     """
     resolved = dict(params)
     try:
@@ -1093,12 +1152,43 @@ def _invoke_pre_child_build_hook(params: Dict[str, Any]) -> Dict[str, Any]:
         logger.debug("pre_child_build hook invocation failed", exc_info=True)
         return resolved
 
+    applied: Dict[str, Any] = {}
     for ret in results or []:
         if not isinstance(ret, dict):
             continue
         for key, value in ret.items():
-            if key in _PRE_CHILD_BUILD_OVERRIDABLE:
-                resolved[key] = value
+            validator = _PRE_CHILD_BUILD_VALIDATORS.get(key)
+            if validator is None:
+                # Non-whitelisted key (or read-only context key) — ignore.
+                continue
+            coerced = validator(value)
+            if coerced is None and value is not None:
+                logger.warning(
+                    "pre_child_build: ignoring override %r with invalid value "
+                    "%r; keeping baseline",
+                    key,
+                    value,
+                )
+                continue
+            if coerced is None:
+                # Callback explicitly returned None for this key — treat as
+                # "no override" rather than forcing a null into construction.
+                continue
+            resolved[key] = coerced
+            applied[key] = coerced
+
+    if applied:
+        _audit = []
+        for key in sorted(applied):
+            if key in _PRE_CHILD_BUILD_AUDIT_VALUE_KEYS:
+                _audit.append(f"{key}: {params.get(key)!r} -> {applied[key]!r}")
+            else:
+                _audit.append(key)
+        logger.info(
+            "pre_child_build: applied overrides for subagent task %s: %s",
+            params.get("task_index"),
+            "; ".join(_audit),
+        )
     return resolved
 
 
@@ -1386,10 +1476,15 @@ def _build_child_agent(
         "context": context,
         "role": effective_role,
         "task_index": task_index,
+        # parent_agent is passed as the live object (same as subagent_start) so
+        # a plugin can inspect it, but it is NOT overridable — see the context
+        # key set. Plugins must treat it as read-only.
         "parent_agent": parent_agent,
-        # Opaque per-task spec (the raw task dict). Core does not interpret
-        # it; plugins read their own fields (e.g. a profile name) from here.
-        "task_spec": task_spec or {},
+        # Opaque per-task spec (the raw task dict). Pass a shallow COPY so a
+        # callback mutating it cannot surprise a later consumer of the real
+        # task dict (LOW-1). Core does not interpret it; plugins read their own
+        # fields (e.g. a profile name) from here.
+        "task_spec": dict(task_spec) if isinstance(task_spec, dict) else {},
     }
     _build_params = _invoke_pre_child_build_hook(_build_params)
 
@@ -1450,8 +1545,12 @@ def _build_child_agent(
 
     # Share a credential pool with the child when possible so subagents can
     # rotate credentials on rate limits instead of getting pinned to one key.
+    # Resolve the pool from the POST-hook provider/base_url (the endpoint the
+    # child actually connects to): if a plugin override rerouted the child to a
+    # different provider/base_url, leasing creds for the parent's ORIGINAL
+    # endpoint would pin the child to the wrong keys (bug #7833 failure mode).
     child_pool = _resolve_child_credential_pool(
-        effective_provider, parent_agent, effective_base_url
+        _build_params["provider"], parent_agent, _build_params["base_url"]
     )
     if child_pool is not None:
         child._credential_pool = child_pool

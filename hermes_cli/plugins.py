@@ -172,10 +172,14 @@ VALID_HOOKS: Set[str] = {
     #   {"enabled_toolsets": [...], "model": "...", ...}
     # Only enabled_toolsets, model, provider, api_mode, base_url,
     # max_iterations, and ephemeral_system_prompt are honoured; other keys are
-    # ignored. This is the generic seam that lets a plugin grant a child MCP
-    # toolsets the parent never loaded (toolset bypass) or pin a per-child
-    # model/prompt — construction concerns the request/execution middleware
-    # seams cannot reach. Pure no-op when unused.
+    # ignored, and a whitelisted key with a malformed value is skipped (the
+    # baseline value is kept) so a bad return can't crash child construction.
+    # This is the generic seam that lets a plugin grant a child MCP toolsets
+    # the parent never loaded (toolset bypass) or pin a per-child model/prompt
+    # — construction concerns the request/execution middleware seams cannot
+    # reach. Pure no-op when unused. NOTE: the callback MUST accept **kwargs —
+    # invoke_hook injects extra kwargs (e.g. telemetry_schema_version) into
+    # every hook call, so a fixed-signature callback would raise.
     "pre_child_build",
     "subagent_start",
     "subagent_stop",

@@ -365,3 +365,234 @@ def test_delegate_task_single_goal_folds_extras_into_task_spec(monkeypatch, fake
     assert seen[0]["task_spec"].get("profile") == "ops", (
         f"top-level profile extra must reach task_spec, got {seen[0]['task_spec']!r}"
     )
+
+
+# ── MEDIUM-1: value validation on the override merge ─────────────────────────
+
+
+def test_malformed_override_values_skipped_baseline_preserved(monkeypatch, fake_parent):
+    """Malformed override VALUES are skipped; the child still builds from baseline.
+
+    Why: AIAgent(...) is constructed OUTSIDE the hook's try/except, so a
+    callback returning max_iterations="garbage", base_url=None, or
+    enabled_toolsets="notalist" would crash delegation if merged blindly. Each
+    whitelisted value must be validated/coerced; a bad one is dropped (baseline
+    kept), construction proceeds.
+    What: callback returns all-malformed values plus one VALID model; assert the
+    child is built with the baseline toolsets/base_url/max_iterations and only
+    the valid model override applied.
+    Test: this assertion.
+    """
+    def fake_invoke_hook(hook_name, **kwargs):
+        if hook_name == "pre_child_build":
+            return [{
+                "max_iterations": "garbage",
+                "base_url": None,
+                "enabled_toolsets": "notalist",
+                "provider": 123,
+                "model": "valid/model",  # the one good override
+            }]
+        return []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.plugins",
+        SimpleNamespace(invoke_hook=fake_invoke_hook, has_hook=lambda n: True),
+    )
+
+    child = _build(parent_agent=fake_parent, toolsets=["terminal"], max_iterations=25)
+    assert child is not None, "delegation must still build the child despite malformed overrides"
+    kw = _FakeAIAgent.last_kwargs
+    # Baselines preserved (malformed overrides rejected):
+    assert kw["enabled_toolsets"] == ["terminal"], kw["enabled_toolsets"]
+    assert kw["base_url"] == "https://parent.example", kw["base_url"]
+    assert kw["max_iterations"] == 25, kw["max_iterations"]
+    assert kw["provider"] == "parent-provider", kw["provider"]
+    # The single valid override applied:
+    assert kw["model"] == "valid/model", kw["model"]
+
+
+def test_int_like_string_max_iterations_coerced(monkeypatch, fake_parent):
+    """A YAML-style int string for max_iterations is coerced to int, not rejected.
+
+    Why: profiles often carry max_iterations as a YAML scalar that arrives as a
+    string ("40"); the validator must coerce it so the budget applies.
+    What: callback returns max_iterations="40"; assert the child got int 40.
+    Test: this assertion.
+    """
+    def fake_invoke_hook(hook_name, **kwargs):
+        if hook_name == "pre_child_build":
+            return [{"max_iterations": "40"}]
+        return []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.plugins",
+        SimpleNamespace(invoke_hook=fake_invoke_hook, has_hook=lambda n: True),
+    )
+
+    _build(parent_agent=fake_parent, toolsets=["terminal"], max_iterations=25)
+    kw = _FakeAIAgent.last_kwargs
+    assert kw["max_iterations"] == 40 and isinstance(kw["max_iterations"], int), kw["max_iterations"]
+
+
+# ── MEDIUM-2: credential-pool resolves from POST-hook provider/base_url ───────
+
+
+def test_override_reroutes_credential_pool_to_post_hook_endpoint(monkeypatch, fake_parent):
+    """A provider/base_url override reroutes the credential pool consistently.
+
+    Why: bug #7833 — the pool must be leased for the endpoint the child ACTUALLY
+    connects to. If a plugin reroutes provider/base_url, resolving the pool from
+    the parent's ORIGINAL endpoint pins the child to the wrong keys.
+    What: record the args _resolve_child_credential_pool is called with; a
+    callback overrides provider+base_url; assert the pool was resolved with the
+    POST-hook (overridden) provider/base_url, matching what AIAgent connected to.
+    Test: this assertion.
+    """
+    def fake_invoke_hook(hook_name, **kwargs):
+        if hook_name == "pre_child_build":
+            return [{"provider": "deepseek", "base_url": "https://deepseek.example"}]
+        return []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.plugins",
+        SimpleNamespace(invoke_hook=fake_invoke_hook, has_hook=lambda n: True),
+    )
+
+    pool_calls: list = []
+
+    def fake_pool(provider, parent_agent, base_url=None):
+        pool_calls.append((provider, base_url))
+        return None  # keep inherited creds; we only assert the routing inputs
+
+    monkeypatch.setattr(dt, "_resolve_child_credential_pool", fake_pool, raising=True)
+
+    _build(parent_agent=fake_parent, toolsets=["terminal"])
+
+    kw = _FakeAIAgent.last_kwargs
+    assert pool_calls, "_resolve_child_credential_pool must be called"
+    called_provider, called_base_url = pool_calls[-1]
+    # Pool resolution inputs MUST equal what the child connected with (post-hook):
+    assert called_provider == "deepseek", called_provider
+    assert called_base_url == "https://deepseek.example", called_base_url
+    assert called_provider == kw["provider"], "pool provider must match connected provider"
+    assert called_base_url == kw["base_url"], "pool base_url must match connected base_url"
+
+
+def test_no_override_credential_pool_uses_baseline_endpoint(monkeypatch, fake_parent):
+    """Without a provider/base_url override, pool resolves from baseline endpoint.
+
+    Why: the MEDIUM-2 fix must not change behaviour when no reroute happens —
+    the pool still keys on the (post-hook == baseline) provider/base_url.
+    What: no-op hook; assert the pool was resolved with the parent's provider.
+    Test: this assertion.
+    """
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.plugins",
+        SimpleNamespace(invoke_hook=lambda *a, **k: [], has_hook=lambda n: False),
+    )
+    pool_calls: list = []
+    monkeypatch.setattr(
+        dt,
+        "_resolve_child_credential_pool",
+        lambda provider, parent_agent, base_url=None: pool_calls.append((provider, base_url)) or None,
+        raising=True,
+    )
+
+    _build(parent_agent=fake_parent, toolsets=["terminal"])
+    assert pool_calls[-1] == ("parent-provider", "https://parent.example"), pool_calls
+
+
+# ── MEDIUM-3: audit log on applied overrides ─────────────────────────────────
+
+
+def test_applied_override_emits_audit_log(monkeypatch, fake_parent, caplog):
+    """Applying overrides emits one audit logger.info naming changed keys + old->new.
+
+    Why: operators must be able to attribute a rogue reroute to the hook.
+    What: callback overrides provider+model+enabled_toolsets; assert a single
+    INFO record names the task and includes old->new for provider/model.
+    Test: this assertion.
+    """
+    import logging
+
+    def fake_invoke_hook(hook_name, **kwargs):
+        if hook_name == "pre_child_build":
+            return [{
+                "provider": "deepseek",
+                "model": "deepseek/deepseek-v4-flash",
+                "enabled_toolsets": ["mcp-cluster-ops"],
+            }]
+        return []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.plugins",
+        SimpleNamespace(invoke_hook=fake_invoke_hook, has_hook=lambda n: True),
+    )
+
+    with caplog.at_level(logging.INFO, logger=dt.logger.name):
+        _build(parent_agent=fake_parent, toolsets=["terminal"])
+
+    audit = [r.getMessage() for r in caplog.records if "pre_child_build: applied overrides" in r.getMessage()]
+    assert len(audit) == 1, f"expected exactly one audit log, got {audit!r}"
+    msg = audit[0]
+    assert "provider" in msg and "parent-provider" in msg and "deepseek" in msg, msg
+    assert "model" in msg and "deepseek/deepseek-v4-flash" in msg, msg
+    assert "enabled_toolsets" in msg, msg
+
+
+def test_no_override_no_audit_log(monkeypatch, fake_parent, caplog):
+    """No applied overrides => no audit log (quiet baseline path).
+
+    Why: the audit line must only appear when the hook actually changed
+    something, so logs stay clean on the overwhelmingly common no-op path.
+    What: no-op hook; assert no 'applied overrides' INFO record.
+    Test: this assertion.
+    """
+    import logging
+
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.plugins",
+        SimpleNamespace(invoke_hook=lambda *a, **k: [], has_hook=lambda n: False),
+    )
+    with caplog.at_level(logging.INFO, logger=dt.logger.name):
+        _build(parent_agent=fake_parent, toolsets=["terminal"])
+    assert not [r for r in caplog.records if "applied overrides" in r.getMessage()]
+
+
+# ── LOW-1: task_spec passed as a copy (callback mutation isolated) ────────────
+
+
+def test_task_spec_mutation_by_callback_is_isolated(monkeypatch, fake_parent):
+    """A callback mutating task_spec cannot affect the caller's real task dict.
+
+    Why: the hook receives task_spec; a buggy/hostile callback mutating it must
+    not surprise later consumers of the original task dict (LOW-1).
+    What: pass a real task dict; callback mutates params['task_spec']; assert the
+    ORIGINAL dict is unchanged.
+    Test: this assertion.
+    """
+    original = {"profile": "ops", "goal": "do the thing"}
+
+    def fake_invoke_hook(hook_name, **kwargs):
+        if hook_name == "pre_child_build":
+            kwargs["task_spec"]["profile"] = "MUTATED"
+            kwargs["task_spec"]["injected"] = True
+        return []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "hermes_cli.plugins",
+        SimpleNamespace(invoke_hook=fake_invoke_hook, has_hook=lambda n: True),
+    )
+
+    _build(parent_agent=fake_parent, toolsets=["terminal"], task_spec=original)
+
+    assert original == {"profile": "ops", "goal": "do the thing"}, (
+        f"callback mutation leaked into the caller's task dict: {original!r}"
+    )
